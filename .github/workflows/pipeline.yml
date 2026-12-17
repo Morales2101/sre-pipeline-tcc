@@ -1,0 +1,189 @@
+name: CI/CD - Build e Deploy
+
+# Dispara em todo push/PR para a main e manualmente pela aba Actions
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Princípio do menor privilégio: cada job pede só o que precisa
+permissions:
+  contents: read
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22'
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
+jobs:
+  # ---------------------------------------------------------------
+  # STEP 1 - Qualidade: lint + testes automatizados
+  # ---------------------------------------------------------------
+  qualidade:
+    name: 1. Lint e testes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Lint (ESLint)
+        run: npm run lint
+
+      - name: Testes unitários e de integração
+        run: npm test
+
+  # ---------------------------------------------------------------
+  # STEP 2 - Segurança (DevSecOps): SCA, segredos e IaC
+  # ---------------------------------------------------------------
+  seguranca:
+    name: 2. Análise de segurança
+    runs-on: ubuntu-latest
+    needs: qualidade
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Auditoria de dependências (npm audit)
+        run: npm audit --audit-level=high
+
+      - name: Trivy - vulnerabilidades, segredos e Dockerfile
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+  # ---------------------------------------------------------------
+  # STEP 3 - Build: imagem Docker + scan da imagem + publicação no GHCR
+  # ---------------------------------------------------------------
+  build:
+    name: 3. Build da imagem Docker
+    runs-on: ubuntu-latest
+    needs: seguranca
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Definir nome da imagem em minúsculas
+        run: echo "IMAGE=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build da imagem
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          build-args: APP_VERSION=${{ github.sha }}
+
+      - name: Teste de fumaça do container (health check)
+        run: |
+          docker run -d --name app -p 3000:3000 "$IMAGE:${{ github.sha }}"
+          for i in $(seq 1 15); do
+            if curl -fsS http://localhost:3000/health; then echo; echo "Container saudável"; break; fi
+            sleep 2
+          done
+          curl -fsS http://localhost:3000/ | grep -q "Lista de Tarefas"
+          docker rm -f app
+
+      - name: Trivy - scan da imagem
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Login no GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publicar imagem no GHCR
+        if: github.event_name != 'pull_request'
+        run: |
+          docker tag "$IMAGE:${{ github.sha }}" "$IMAGE:latest"
+          docker push "$IMAGE:${{ github.sha }}"
+          docker push "$IMAGE:latest"
+
+  # ---------------------------------------------------------------
+  # STEP 4 - Deploy: front-end publicado no GitHub Pages + verificação
+  # ---------------------------------------------------------------
+  deploy:
+    name: 4. Deploy (GitHub Pages)
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Gerar front-end estático
+        run: npm run build:static
+        env:
+          APP_VERSION: ${{ github.sha }}
+
+      - name: Configurar GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Enviar artefato
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: dist
+
+      - name: Publicar no GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+      - name: Verificação pós-deploy (smoke test)
+        run: |
+          URL="${{ steps.deployment.outputs.page_url }}"
+          for i in $(seq 1 10); do
+            if curl -fsS "$URL" | grep -q "Lista de Tarefas"; then
+              echo "Deploy verificado com sucesso em $URL"; exit 0
+            fi
+            echo "Aguardando publicação... ($i)"; sleep 10
+          done
+          echo "Falha: a página não respondeu como esperado"; exit 1

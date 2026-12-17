@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lista de Tarefas · Pipeline SRE</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="card">
+    <header>
+      <h1>Lista de Tarefas</h1>
+      <p class="subtitle">Aplicação de exemplo entregue por um pipeline CI/CD</p>
+    </header>
+
+    <form id="task-form" autocomplete="off">
+      <label for="task-input" class="sr-only">Nova tarefa</label>
+      <input id="task-input" type="text" maxlength="120" placeholder="O que precisa ser feito?" required>
+      <button type="submit">Adicionar</button>
+    </form>
+    <p id="error" class="error" role="alert"></p>
+
+    <ul id="task-list" aria-live="polite"></ul>
+
+    <footer>
+      <span id="summary">0 tarefas</span>
+      <button id="clear-done" type="button" class="link">Limpar concluídas</button>
+    </footer>
+  </main>
+  <p class="build-info">Build: <span id="build-version">dev</span></p>
+
+  <script src="tasks.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
